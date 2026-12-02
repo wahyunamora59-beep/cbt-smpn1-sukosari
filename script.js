@@ -41,6 +41,8 @@ let loginGraceUntil = 0;
 
 // Isian & Jodoh: draf lokal (belum dikirim), jawaban yang sudah ada di server, status kirim
 let drafLokal = {}, terkirim = {}, sedangMenyimpan = {};
+// Melanjutkan ujian: dokumen sesi yang ditemukan, ID dokumennya, dan catatan reset yang akan ditandai terpakai
+let pendingSesiRef = null, idSesiDokumen = null, resetAktifRefs = [];
 
 window.currentMatchingSoal = null;
 window.currentMatchingJawaban = {};
@@ -134,6 +136,7 @@ function showModal(o) {
   document.getElementById("modalIcon").textContent = i || (t === "success" ? "✅" : t === "error" ? "❌" : t === "warning" ? "⚠️" : "ℹ️");
   document.getElementById("modalIcon").className = `modal-icon ${t}`;
   document.getElementById("modalTitle").textContent = d;
+  document.getElementById("modalMessage").style.whiteSpace = "pre-line";
   document.getElementById("modalMessage").textContent = m;
   const h = document.getElementById("modalCheckboxContainer");
   if (s) { h.style.display = "flex"; document.getElementById("modalCheckboxLabel").textContent = c; document.getElementById("modalCheckbox").checked = false; }
@@ -534,14 +537,15 @@ async function handleLogin() {
 
 // ==================== CEK RESET ====================
 async function cekResetUjian(u, m, j) {
+  resetAktifRefs = [];
   try {
     const snap = await window.Firebase.getDocs(window.Firebase.collection(window.db, "cache_reset"));
     for (const d of snap.docs) {
       const row = d.data();
-      if (row.username === u && (row.mapel === m || row.mapel === "*" || row.mapel === "SEMUA") && (row.jenis === j || row.jenis === "*" || row.jenis === "SEMUA") && row.reset === "YA") return true;
+      if (row.username === u && (row.mapel === m || row.mapel === "*" || row.mapel === "SEMUA") && (row.jenis === j || row.jenis === "*" || row.jenis === "SEMUA") && row.reset === "YA") resetAktifRefs.push(d.ref);
     }
   } catch (e) {}
-  return false;
+  return resetAktifRefs.length > 0;
 }
 
 // ==================== LOAD UJIAN AKTIF ====================
@@ -732,8 +736,12 @@ async function prosesUjianDipilih(u) {
         ),
       );
       if (!sesiSnap.empty) {
-        const sesi = sesiSnap.docs[0].data();
-        sesi.idSesi = sesiSnap.docs[0].id;
+        // Sesi terbaru yang masih aktif. idSesi asli tetap dipakai (jawaban tersimpan dengan ID itu)
+        const urut = [...sesiSnap.docs].sort((a, b) => String(b.data().waktuMulai || "").localeCompare(String(a.data().waktuMulai || "")));
+        const sesi = urut[0].data();
+        sesi.docId = urut[0].id;
+        sesi.idSesi = sesi.idSesi || urut[0].id;
+        pendingSesiRef = urut[0].ref;
         pendingUser = siswa;
         pendingUjian = jadwalLengkap;
         pendingWaktuSelesai = wS;
@@ -791,8 +799,9 @@ function cancelConfirm() {
 }
 function cancelResume() {
   if (!confirm("Hapus sesi?")) return;
-  if (pendingSesiAktif && window.db)
-    window.Firebase.addDoc(window.Firebase.collection(window.db, "sesi_ujian"), { ...pendingSesiAktif, status: "Dibatalkan" });
+  // Tandai sesi lama dibatalkan (bukan menambah salinan), supaya tidak muncul lagi sebagai sesi aktif
+  if (pendingSesiRef && window.db)
+    window.Firebase.updateDoc(pendingSesiRef, { status: "Dibatalkan", waktuBatal: new Date().toISOString() }).catch((e) => console.warn("Gagal membatalkan sesi:", e));
   document.getElementById("resumeScreen").style.display = "none";
   document.getElementById("confirmScreen").style.display = "block";
   document.getElementById("confirmNIS").textContent = pendingUser.nis;
@@ -810,6 +819,7 @@ async function continueExam() {
   waktuSelesai = pendingWaktuSelesai;
   minimalMenit = pendingUjian.min || 0;
   idSesi = pendingSesiAktif.idSesi;
+  idSesiDokumen = pendingSesiAktif.docId || null;
   waktuMulaiServer = new Date(pendingSesiAktif.waktuMulai);
   try { const s = localStorage.getItem(`skor_${idSesi}`); window.skorPerSoal = s ? JSON.parse(s) : {}; } catch (e) { window.skorPerSoal = {}; }
   loginGraceUntil = Date.now() + 10000;
@@ -853,8 +863,14 @@ async function startExam() {
   waktuMulaiServer = new Date();
   idSesi = "SES-" + Date.now() + "-" + Math.random().toString(36).substr(2, 9);
   window.skorPerSoal = {};
-  drafLokal = {}; terkirim = {};
+  drafLokal = {}; terkirim = {}; idSesiDokumen = null;
   localStorage.removeItem(`skor_${idSesi}`);
+  // Reset admin hanya berlaku sekali. Setelah dipakai ditandai TERPAKAI, supaya keluar-masuk berikutnya melanjutkan ujian
+  if (window.db && resetAktifRefs.length) {
+    const refs = resetAktifRefs;
+    resetAktifRefs = [];
+    refs.forEach((r) => window.Firebase.updateDoc(r, { reset: "TERPAKAI" }).catch((e) => console.warn("Gagal menandai reset:", e)));
+  }
   loginGraceUntil = Date.now() + 10000;
   if (window.db)
     window.Firebase.addDoc(window.Firebase.collection(window.db, "sesi_ujian"), {
@@ -883,14 +899,19 @@ async function startExam() {
 async function loadJawabanDariFirebase() {
   if (!window.db || !idSesi) return;
   try {
+    const ids = [idSesi];
+    if (idSesiDokumen && idSesiDokumen !== idSesi) ids.push(idSesiDokumen);
     const snap = await window.Firebase.getDocs(
-      window.Firebase.query(window.Firebase.collection(window.db, "jawaban_siswa"), window.Firebase.where("idSesi", "==", idSesi)),
+      window.Firebase.query(window.Firebase.collection(window.db, "jawaban_siswa"), ids.length > 1 ? window.Firebase.where("idSesi", "in", ids) : window.Firebase.where("idSesi", "==", idSesi)),
     );
     jawabanLokal = {};
     terkirim = {};
+    const waktuTiap = {};
     snap.forEach((d) => {
       const data = d.data();
-      if (data.idSoal && data.jawaban !== undefined) {
+      // Jika satu soal punya dua catatan, pakai yang paling baru
+      if (data.idSoal && data.jawaban !== undefined && String(data.timestamp || "") >= (waktuTiap[data.idSoal] || "")) {
+        waktuTiap[data.idSoal] = String(data.timestamp || "");
         jawabanLokal[data.idSoal] = data.jawaban;
         terkirim[data.idSoal] = data.jawaban;
       }
@@ -1272,15 +1293,36 @@ function konfirmasiSelesai() {
     showError(`⏰ Tunggu ${s} menit lagi sebelum bisa selesai!`);
     return;
   }
-  const b = dataSoal.filter((s) => !jawabanLokal[s.id]).length;
+  // Soal belum dijawab: tidak ada jawaban tersimpan dan tidak ada draf isian/jodoh yang akan ikut dikirim
+  const kosong = [], belumLengkap = [];
+  dataSoal.forEach((q, i) => {
+    const tersimpan = jawabanLokal[q.id] !== undefined && jawabanLokal[q.id] !== "";
+    const draf = drafLokal[q.id];
+    if (!tersimpan && draf === undefined) { kosong.push(i); return; }
+    if (q.tipe === "Jodoh" && draf !== undefined) {
+      try {
+        if (Object.keys(JSON.parse(draf)).length < Object.keys(JSON.parse(q.kunci)).length) belumLengkap.push(i);
+      } catch (e) {}
+    }
+  });
+  const daftarNomor = (arr) => arr.slice(0, 20).map((i) => i + 1).join(", ") + (arr.length > 20 ? ` dan ${arr.length - 20} lainnya` : "");
+  const adaPeringatan = kosong.length > 0 || belumLengkap.length > 0;
+  let pesan = "";
+  if (kosong.length) pesan += `⚠️ ${kosong.length} soal BELUM DIJAWAB:\nNo. ${daftarNomor(kosong)}\n\n`;
+  if (belumLengkap.length) pesan += `⚠️ Menjodohkan belum lengkap:\nNo. ${daftarNomor(belumLengkap)}\n\n`;
+  pesan += `📝 ${dataSoal.length - kosong.length} dari ${dataSoal.length} soal sudah dijawab`;
+  if (Object.keys(drafLokal).length) pesan += `\n💾 ${Object.keys(drafLokal).length} isian/jodoh belum disimpan (akan ikut dikirim)`;
+  const pertama = kosong.length ? kosong[0] : belumLengkap[0];
   showModal({
     iconType: "warning",
-    title: "Akhiri Ujian?",
-    message: `📝 ${dataSoal.length - b} dijawab\n⚠️ ${b} belum` + (Object.keys(drafLokal).length ? `\n💾 ${Object.keys(drafLokal).length} isian/jodoh belum disimpan (akan ikut dikirim)` : ""),
+    title: adaPeringatan ? "Masih Ada Soal Belum Dijawab" : "Akhiri Ujian?",
+    message: pesan,
     showCheckbox: true,
     checkboxLabel: "Saya yakin",
     buttons: [
-      { text: "Lanjutkan", type: "secondary" },
+      adaPeringatan
+        ? { text: `Periksa Soal No. ${pertama + 1}`, type: "primary", onClick: () => goToSoal(pertama) }
+        : { text: "Lanjutkan", type: "secondary" },
       { text: "Ya, Selesai", type: "warning", onClick: (c) => { if (!c) showError("Centang!"); else selesaiUjian(); } },
     ],
   });
