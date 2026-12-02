@@ -1679,9 +1679,14 @@ function openKatrolModal(idRecord = null) {
             <small>💡 Hitung Ulang Nilai <b>tidak</b> menghapus katrol (field terpisah).</small>
         </div>
         ${!idRecord ? `<div class="form-row">
-            <div class="form-group"><label>Filter Kelas (kosong = semua)</label><input id="katrolKelas" placeholder="cth: 9A"></div>
-            <div class="form-group"><label>Filter Mapel (kosong = semua)</label><input id="katrolMapel" placeholder="cth: Matematika"></div>
-        </div>` : ''}
+            <div class="form-group"><label>Filter Jenjang</label><select id="katrolJenjang"></select></div>
+            <div class="form-group"><label>Filter Kelas</label><select id="katrolKelas"></select></div>
+        </div>
+        <div class="form-row">
+            <div class="form-group"><label>Filter Mapel</label><select id="katrolMapel"></select></div>
+            <div class="form-group"><label>Filter Jenis Ujian</label><select id="katrolJenis"></select></div>
+        </div>
+        <p id="katrolJumlah" style="font-size:13px;color:#475569;margin-bottom:12px"></p>` : ''}
         <div class="form-group"><label>Metode</label>
             <select id="katrolMode">
                 <option value="add">➕ Tambah Poin (+X)</option>
@@ -1706,6 +1711,34 @@ function openKatrolModal(idRecord = null) {
             <button class="btn btn-secondary" onclick="closeModal()">Batal</button>
         </div>
     `);
+    if (!idRecord) pasangFilterKatrol();
+}
+// Filter katrol: Jenjang, Kelas, Mapel, Jenis. Pilihan menyesuaikan data yang ada; kosong = semua
+function cocokKatrol(h) {
+    const v = (id) => document.getElementById(id)?.value || '';
+    return (!v('katrolJenjang') || String(h.jenjang) === v('katrolJenjang'))
+        && (!v('katrolKelas') || h.kelas === v('katrolKelas'))
+        && (!v('katrolMapel') || h.mapel === v('katrolMapel'))
+        && (!v('katrolJenis') || h.jenisUjian === v('katrolJenis'));
+}
+function pasangFilterKatrol() {
+    const ids = { jenjang: 'katrolJenjang', kelas: 'katrolKelas', mapel: 'katrolMapel', jenisUjian: 'katrolJenis' };
+    const label = { jenjang: 'Semua Jenjang', kelas: 'Semua Kelas', mapel: 'Semua Mapel', jenisUjian: 'Semua Jenis' };
+    const urut = (a, b) => String(a).localeCompare(String(b), 'id', { numeric: true });
+    const segarkan = () => {
+        // Pilihan tiap filter dihitung dari data yang cocok dengan filter lainnya
+        Object.keys(ids).forEach(k => {
+            const sel = document.getElementById(ids[k]);
+            const lama = sel.value;
+            const sisa = allHasil.filter(h => Object.keys(ids).every(o => o === k || !document.getElementById(ids[o]).value || String(h[o]) === document.getElementById(ids[o]).value));
+            const daftar = [...new Set(sisa.map(h => h[k]).filter(Boolean).map(String))].sort(urut);
+            sel.innerHTML = `<option value="">${label[k]}</option>` + daftar.map(x => `<option value="${amankan(x)}">${amankan(x)}</option>`).join('');
+            sel.value = daftar.includes(lama) ? lama : '';
+        });
+        document.getElementById('katrolJumlah').innerHTML = `👥 <strong>${allHasil.filter(cocokKatrol).length}</strong> nilai siswa sesuai filter`;
+    };
+    Object.values(ids).forEach(id => { document.getElementById(id).onchange = segarkan; });
+    segarkan();
 }
 async function previewKatrol(idRecord) {
     const mode = document.getElementById('katrolMode').value;
@@ -1717,13 +1750,7 @@ async function previewKatrol(idRecord) {
         const rec = allHasil.find(x => x._id === idRecord);
         if (rec) targets.push(rec);
     } else {
-        const kf = (document.getElementById('katrolKelas')?.value || '').toLowerCase().trim();
-        const mf = (document.getElementById('katrolMapel')?.value || '').toLowerCase().trim();
-        targets = allHasil.filter(h => {
-            if (kf && (h.kelas||'').toLowerCase() !== kf) return false;
-            if (mf && (h.mapel||'').toLowerCase() !== mf) return false;
-            return true;
-        });
+        targets = allHasil.filter(cocokKatrol);
     }
     if (!targets.length) { toast('Tidak ada data yang cocok', 'error'); return; }
     const preview = targets.map(t => {
