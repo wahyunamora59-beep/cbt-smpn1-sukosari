@@ -274,6 +274,7 @@ table tr:hover{background:#F8FAFC}
                 <button class="btn btn-success" onclick="exportHasilXLS()"><i class="fas fa-file-excel"></i> Export Excel</button>
                 <button class="btn btn-primary" onclick="exportHasil()"><i class="fas fa-file-csv"></i> Export CSV</button>
                 <button class="btn btn-warning" onclick="hitungUlangSemuaNilai()" style="background:#8B5CF6"><i class="fas fa-calculator"></i> Hitung Ulang Nilai</button>
+                <button class="btn btn-success" onclick="pulihkanNilai()"><i class="fas fa-life-ring"></i> Pulihkan Nilai dari Jawaban</button>
                 <button class="btn" onclick="openKatrolModal()" style="background:#EC4899;color:white"><i class="fas fa-arrow-up"></i> Katrol Nilai</button>
                 <button class="btn btn-danger" onclick="deleteAllNilai()"><i class="fas fa-trash"></i> Hapus Semua Nilai</button>
             </div>
@@ -1433,6 +1434,120 @@ function hitungSkorParsial(soal, jawabanSiswa, bobot) {
     }
     return cekJawabanBenar(soal, jawabanSiswa) ? bobot : 0;
 }
+// ==================== PULIHKAN NILAI DARI JAWABAN ====================
+// Membuat kembali data nilai_akhir yang hilang, dihitung dari jawaban_siswa + kunci di cache_soal.
+// Tidak mengubah atau menghapus data apa pun selain menambah nilai yang belum ada.
+async function pulihkanNilai() {
+    if (window.peran !== 'admin') return;
+    toast('⏳ Membaca data...', 'info');
+    try {
+        const F = window.Firebase, db = window.db;
+        const baca = async (n) => (await F.getDocs(F.collection(db, n))).docs;
+        const [sesiDocs, jawabDocs, soalDocs, nilaiDocs, resetDocs] = await Promise.all(['sesi_ujian', 'jawaban_siswa', 'cache_soal', 'nilai_akhir', 'cache_reset'].map(baca));
+        const soalList = soalDocs.map(d => d.data()).filter(x => x.id);
+
+        // Sesi lama pernah menyimpan jawaban dengan ID dokumen sesi, jadi keduanya disatukan
+        const sesiMap = {}, alias = {};
+        sesiDocs.forEach(d => { const x = d.data(); const id = x.idSesi || d.id; sesiMap[id] = x; alias[d.id] = id; });
+        const grup = {};
+        jawabDocs.forEach(d => {
+            const r = d.data();
+            if (!r.idSesi || !r.idSoal) return;
+            const key = alias[r.idSesi] || r.idSesi;
+            const g = grup[key] || (grup[key] = { jawaban: {}, waktu: {}, meta: r, terakhir: '' });
+            const t = String(r.timestamp || '');
+            if (t >= (g.waktu[r.idSoal] || '')) { g.waktu[r.idSoal] = t; g.jawaban[r.idSoal] = r.jawaban; }
+            if (t > g.terakhir) g.terakhir = t;
+        });
+
+        const sudahAda = new Set(), idSudahAda = new Set();
+        nilaiDocs.forEach(d => { const n = d.data(); idSudahAda.add(n.idSesi); sudahAda.add([n.username, n.mapel, n.jenisUjian].join('|')); });
+        const resets = resetDocs.map(d => d.data()).filter(r => r.reset === 'YA');
+        const kenaReset = (u, m, j) => resets.some(r => r.username === u && (r.mapel === m || r.mapel === '*' || r.mapel === 'SEMUA') && (r.jenis === j || r.jenis === '*' || r.jenis === 'SEMUA'));
+
+        const kandidat = {}, dilewati = { sudahAda: 0, reset: 0, tanpaSoal: 0 };
+        Object.keys(grup).forEach(idSesi => {
+            const g = grup[idSesi], m = g.meta, sesi = sesiMap[idSesi] || {};
+            const username = m.username || sesi.username, mapel = m.mapel || sesi.mapel, jenis = m.jenisUjian || sesi.jenisUjian;
+            if (!username || !mapel || !jenis) return;
+            const kunci = [username, mapel, jenis].join('|');
+            if (idSudahAda.has(idSesi) || sudahAda.has(kunci)) { dilewati.sudahAda++; return; }
+            if (kenaReset(username, mapel, jenis)) { dilewati.reset++; return; }
+            const jenjang = m.jenjang || sesi.jenjang;
+            const soalUjian = soalList.filter(x => x.mapel === mapel && x.jenis === jenis && (x.status === 'Aktif' || x.status === undefined) && (String(x.jenjang) === String(jenjang) || !jenjang));
+            if (!soalUjian.length) { dilewati.tanpaSoal++; return; }
+            let totalSkor = 0, totalBobot = 0, jumlahBenar = 0;
+            soalUjian.forEach(x => {
+                const bobot = Number(x.bobot) || 1;
+                totalBobot += bobot;
+                const jw = g.jawaban[x.id];
+                if (jw == null || jw === '') return;
+                totalSkor += hitungSkorParsial(x, jw, bobot);
+                if (cekJawabanBenar(x, jw)) jumlahBenar++;
+            });
+            if (totalSkor > totalBobot) totalSkor = totalBobot;
+            const persen = totalBobot > 0 ? Math.round((totalSkor / totalBobot) * 100) : 0;
+            const selesai = sesi.status === 'Selesai';
+            const rekam = {
+                idSesi, username, nis: m.nis || sesi.nis || '', nama: m.nama || sesi.nama || username,
+                kelas: m.kelas || sesi.kelas || '', jenjang: jenjang || '', mapel, jenisUjian: jenis,
+                totalSkor, jumlahBenar, jumlahSoal: soalUjian.length, totalBobot, persentase: persen + '%',
+                pelanggaran: {}, totalPelanggaran: 0,
+                timestamp: sesi.waktuSelesai || g.terakhir || sesi.waktuMulai || new Date().toISOString(),
+                pulihDariJawaban: true, dipulihkanPada: new Date().toISOString()
+            };
+            const mulai = String(sesi.waktuMulai || g.terakhir || '');
+            const lama = kandidat[kunci];
+            // Satu siswa, satu mapel, satu jenis ujian: pilih sesi yang sudah selesai dan paling baru
+            if (!lama || (selesai && !lama.selesai) || (selesai === lama.selesai && mulai > lama.mulai)) kandidat[kunci] = { rekam, selesai, mulai };
+        });
+
+        const semua = Object.values(kandidat);
+        const selesaiList = semua.filter(x => x.selesai).map(x => x.rekam);
+        const lainList = semua.filter(x => !x.selesai).map(x => x.rekam);
+        if (!semua.length) {
+            toast(`Tidak ada nilai yang bisa dipulihkan (sudah ada: ${dilewati.sudahAda}, kena reset: ${dilewati.reset}, soal tidak ditemukan: ${dilewati.tanpaSoal})`, 'info');
+            return;
+        }
+        window._pendingPulih = { selesaiList, lainList };
+        const baris = (list, tanda) => list.sort((a, b) => (a.kelas || '').localeCompare(b.kelas || '') || (a.nama || '').localeCompare(b.nama || '')).map(r =>
+            `<tr><td>${amankan(r.nama)}</td><td>${amankan(r.kelas)}</td><td>${amankan(r.mapel)}</td><td>${amankan(r.jenisUjian)}</td><td><strong>${r.totalSkor}/${r.totalBobot}</strong></td><td>${tanda}</td></tr>`).join('');
+        openModal('🛟 Pulihkan Nilai dari Jawaban', `
+            <div class="info-box"><strong>${selesaiList.length}</strong> nilai siswa yang sudah <strong>Selesai</strong> bisa dipulihkan.
+            Nilai dihitung ulang dari jawaban dan kunci di bank soal. <strong>Pelanggaran dan katrol tidak ikut pulih</strong> karena tidak tersimpan di jawaban.</div>
+            <p style="font-size:12px;color:#64748B;margin:8px 0">Dilewati: sudah punya nilai ${dilewati.sudahAda} · sedang direset ${dilewati.reset} · soal tidak ditemukan ${dilewati.tanpaSoal}</p>
+            ${lainList.length ? `<label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin:10px 0"><input type="checkbox" id="pulihLain" style="margin-top:3px"> Sertakan juga <strong>${lainList.length}</strong> siswa yang sesinya belum berstatus Selesai tetapi sudah punya jawaban (nilainya bisa belum final)</label>` : ''}
+            <div style="max-height:300px;overflow:auto;border:1px solid #E2E8F0;border-radius:8px">
+                <table><thead><tr><th>Nama</th><th>Kelas</th><th>Mapel</th><th>Jenis</th><th>Skor</th><th>Status</th></tr></thead><tbody>
+                ${baris([...selesaiList], '<span class="badge badge-green">Selesai</span>')}${baris([...lainList], '<span class="badge badge-yellow">Belum selesai</span>')}
+                </tbody></table>
+            </div>
+            <div style="margin-top:16px;display:flex;gap:10px">
+                <button class="btn btn-secondary" onclick="closeModal()">Batal</button>
+                <button class="btn btn-success" onclick="eksekusiPulihkanNilai()">✅ Pulihkan</button>
+            </div>`);
+    } catch (e) { console.error(e); toast('❌ Error: ' + e.message, 'error'); }
+}
+async function eksekusiPulihkanNilai() {
+    if (window.peran !== 'admin') return;
+    const p = window._pendingPulih;
+    if (!p) { closeModal(); return; }
+    const daftar = [...p.selesaiList, ...(document.getElementById('pulihLain')?.checked ? p.lainList : [])];
+    closeModal();
+    if (!daftar.length) return;
+    try {
+        const F = window.Firebase, db = window.db;
+        for (let i = 0; i < daftar.length; i += 400) {
+            const batch = F.writeBatch(db);
+            daftar.slice(i, i + 400).forEach(r => batch.set(F.doc(F.collection(db, 'nilai_akhir')), r));
+            await batch.commit();
+        }
+        window._pendingPulih = null;
+        toast(`✅ ${daftar.length} nilai dipulihkan`);
+        renderHasil(); loadDashboard();
+    } catch (e) { console.error(e); toast('❌ Gagal: ' + e.message, 'error'); }
+}
+
 async function hitungUlangSemuaNilai() {
     if (!confirm('🔄 HITUNG ULANG SEMUA NILAI?\n\nSistem akan:\n• Baca semua nilai_akhir\n• Hitung ulang dari jawaban_siswa + cache_soal\n• Update nilai_akhir yang tidak cocok\n\nProses ini TIDAK menghapus jawaban siswa. Lanjutkan?')) return;
     toast('⏳ Memuat data...', 'info');
@@ -1934,7 +2049,7 @@ Object.assign(window, {
     lihatDetailJawaban, tutupDetailRekap,
     hitungUlangSemuaNilai, eksekusiHitungUlang,
     openKatrolModal, previewKatrol, executeKatrol,
-    modeGuru, downloadTemplateSoal, uploadSoal,
+    modeGuru, downloadTemplateSoal, uploadSoal, pulihkanNilai, eksekusiPulihkanNilai,
     renderRangking, tampilkanRangking
 });
 
